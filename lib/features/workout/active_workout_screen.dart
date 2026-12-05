@@ -854,61 +854,6 @@ class _ExerciseCard extends StatelessWidget {
     final done = progress.isSetDone(s);
     final strike = done ? TextDecoration.lineThrough : null;
 
-    void stepWeight(double delta) {
-      final display = round1(toDisplay(s.weight, unit));
-      final next = round1(display + delta);
-      onWeight(s, next <= 0 ? 0 : round3(fromDisplay(next, unit)));
-    }
-
-    Widget stepper({
-      required String value,
-      required Color color,
-      required VoidCallback onDown,
-      required VoidCallback onUp,
-      required String downLabel,
-      required String upLabel,
-    }) => Container(
-      height: 44,
-      decoration: BoxDecoration(
-        color: t.ground,
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Row(
-        children: [
-          IconBtn(
-            icon: Ico.minus,
-            label: downLabel,
-            onTap: onDown,
-            width: 40,
-            iconSize: 14,
-            stroke: 2.6,
-            color: t.ink,
-            radius: 12,
-          ),
-          Expanded(
-            child: FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                value,
-                textAlign: TextAlign.center,
-                style: grotesk(17, color: color, decoration: strike),
-              ),
-            ),
-          ),
-          IconBtn(
-            icon: Ico.plus,
-            label: upLabel,
-            onTap: onUp,
-            width: 40,
-            iconSize: 14,
-            stroke: 2.6,
-            color: t.ink,
-            radius: 12,
-          ),
-        ],
-      ),
-    );
-
     return AnimatedOpacity(
       key: ValueKey(s.id),
       duration: const Duration(milliseconds: 200),
@@ -921,21 +866,32 @@ class _ExerciseCard extends StatelessWidget {
               ? 'Undo set ${i + 1} of ${exercise.name}'
               : 'Mark set ${i + 1} of ${exercise.name} done',
         ),
-        stepper(
-          value: fmtWeightValue(s.weight, unit),
+        _Stepper(
+          key: ValueKey('w${s.id}'),
+          value: round1(toDisplay(s.weight, unit)),
+          step: 0.1,
+          decimal: true,
+          format: (v) => v <= 0 ? 'BW' : fmtNumber(v),
           color: isWeightUp(s) ? t.up : t.ink,
-          onDown: () => stepWeight(-0.1),
-          onUp: () => stepWeight(0.1),
+          strike: strike,
+          onCommit: (v) =>
+              onWeight(s, v <= 0 ? 0 : round3(fromDisplay(v, unit))),
           downLabel: 'Decrease weight, set ${i + 1}',
           upLabel: 'Increase weight, set ${i + 1}',
+          editLabel: 'Weight, set ${i + 1}',
         ),
-        stepper(
-          value: '${s.reps}',
+        _Stepper(
+          key: ValueKey('r${s.id}'),
+          value: s.reps.toDouble(),
+          step: 1,
+          decimal: false,
+          format: (v) => '${v.round()}',
           color: isRepsUp(s) ? t.up : t.ink,
-          onDown: () => onReps(s, s.reps > 0 ? s.reps - 1 : 0),
-          onUp: () => onReps(s, s.reps + 1),
+          strike: strike,
+          onCommit: (v) => onReps(s, v.round()),
           downLabel: 'Fewer reps, set ${i + 1}',
           upLabel: 'More reps, set ${i + 1}',
+          editLabel: 'Reps, set ${i + 1}',
         ),
       ]),
     );
@@ -1216,6 +1172,236 @@ class _Footer extends StatelessWidget {
               ),
             ),
           ),
+        ],
+      ),
+    );
+  }
+}
+
+/// − value + control. Tap a button to step once; hold it to keep stepping
+/// (speeding up the longer it's held). Double-tap the value to type a number.
+///
+/// While held, the value only changes locally and is written once on release,
+/// so a long hold doesn't spam the database.
+class _Stepper extends StatefulWidget {
+  const _Stepper({
+    super.key,
+    required this.value,
+    required this.step,
+    required this.decimal,
+    required this.format,
+    required this.color,
+    required this.strike,
+    required this.onCommit,
+    required this.downLabel,
+    required this.upLabel,
+    required this.editLabel,
+  });
+
+  final double value;
+  final double step;
+  final bool decimal;
+  final String Function(double) format;
+  final Color color;
+  final TextDecoration? strike;
+  final ValueChanged<double> onCommit;
+  final String downLabel;
+  final String upLabel;
+  final String editLabel;
+
+  @override
+  State<_Stepper> createState() => _StepperState();
+}
+
+class _StepperState extends State<_Stepper> {
+  static const _holdDelay = Duration(milliseconds: 400);
+
+  /// Value shown while a hold is in progress / before the DB catches up.
+  double? _live;
+  bool _holding = false;
+  Timer? _timer;
+  int _ticks = 0;
+
+  bool _editing = false;
+  final _controller = TextEditingController();
+  final _focus = FocusNode();
+
+  double get _current => _live ?? widget.value;
+
+  @override
+  void initState() {
+    super.initState();
+    _focus.addListener(() {
+      if (mounted && !_focus.hasFocus && _editing) _finishEdit();
+    });
+  }
+
+  @override
+  void didUpdateWidget(_Stepper old) {
+    super.didUpdateWidget(old);
+    // Drop the local value once the stored value has caught up with it.
+    if (!_holding && _live != null && (widget.value - _live!).abs() < 1e-6) {
+      _live = null;
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    if (_holding && _live != null) widget.onCommit(_live!);
+    _controller.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+
+  double _clean(double v) {
+    if (v < 0) return 0;
+    return widget.decimal ? round1(v) : v.roundToDouble();
+  }
+
+  void _bump(int dir) {
+    setState(() => _live = _clean(_current + dir * widget.step));
+  }
+
+  void _start(int dir) {
+    _timer?.cancel();
+    _holding = true;
+    _ticks = 0;
+    _bump(dir);
+    _timer = Timer(_holdDelay, () => _repeat(dir));
+  }
+
+  void _repeat(int dir) {
+    if (!mounted || !_holding) return;
+    _bump(dir);
+    _ticks++;
+    // Speed up: 120ms → 60ms → 30ms between steps.
+    final ms = _ticks < 10 ? 120 : (_ticks < 30 ? 60 : 30);
+    _timer = Timer(Duration(milliseconds: ms), () => _repeat(dir));
+  }
+
+  void _stop() {
+    _timer?.cancel();
+    _timer = null;
+    if (!_holding) return;
+    _holding = false;
+    final v = _live;
+    if (v != null && (v - widget.value).abs() >= 1e-6) {
+      widget.onCommit(v);
+    } else {
+      setState(() => _live = null);
+    }
+  }
+
+  void _startEdit() {
+    final v = _current;
+    _controller.text = v <= 0 && widget.decimal ? '' : widget.format(v);
+    _controller.selection = TextSelection(
+      baseOffset: 0,
+      extentOffset: _controller.text.length,
+    );
+    setState(() => _editing = true);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _focus.requestFocus();
+    });
+  }
+
+  void _finishEdit() {
+    if (!_editing || !mounted) return;
+    final text = _controller.text.trim().replaceAll(',', '.');
+    final parsed = text.isEmpty ? null : double.tryParse(text);
+    final v = parsed == null
+        ? null
+        : (parsed < 0
+              ? 0.0
+              : (widget.decimal ? parsed : parsed.roundToDouble()));
+    final changed = v != null && (v - widget.value).abs() >= 1e-6;
+    setState(() {
+      _editing = false;
+      if (changed) _live = widget.decimal ? round1(v) : v;
+    });
+    if (changed) widget.onCommit(v);
+  }
+
+  Widget _button(Ico icon, String label, int dir, Color ink) {
+    return Semantics(
+      button: true,
+      label: label,
+      child: Material(
+        color: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () {},
+          onTapDown: (_) => _start(dir),
+          onTapUp: (_) => _stop(),
+          onTapCancel: _stop,
+          child: SizedBox(
+            width: 40,
+            height: 44,
+            child: Center(
+              child: SvgIcon(icon, size: 14, color: ink, stroke: 2.6),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final t = context.tokens;
+    final style = grotesk(17, color: widget.color, decoration: widget.strike);
+
+    final Widget middle = _editing
+        ? TextField(
+            controller: _controller,
+            focusNode: _focus,
+            textAlign: TextAlign.center,
+            style: grotesk(17, color: t.ink),
+            keyboardType: TextInputType.numberWithOptions(
+              decimal: widget.decimal,
+            ),
+            inputFormatters: [
+              FilteringTextInputFormatter.allow(
+                widget.decimal ? RegExp(r'[0-9.,]') : RegExp(r'[0-9]'),
+              ),
+            ],
+            textInputAction: TextInputAction.done,
+            onSubmitted: (_) => _finishEdit(),
+            onTapOutside: (_) => _focus.unfocus(),
+            decoration: const InputDecoration.collapsed(hintText: ''),
+          )
+        : GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onDoubleTap: _startEdit,
+            child: Semantics(
+              label: widget.editLabel,
+              hint: 'Double tap to type a value',
+              child: Center(
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    widget.format(_current),
+                    textAlign: TextAlign.center,
+                    style: style,
+                  ),
+                ),
+              ),
+            ),
+          );
+
+    return Container(
+      height: 44,
+      decoration: BoxDecoration(
+        color: t.ground,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Row(
+        children: [
+          _button(Ico.minus, widget.downLabel, -1, t.ink),
+          Expanded(child: middle),
+          _button(Ico.plus, widget.upLabel, 1, t.ink),
         ],
       ),
     );

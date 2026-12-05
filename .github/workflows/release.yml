@@ -1,0 +1,133 @@
+# Builds the Android APK and attaches it to a DRAFT GitHub release whenever the version goes up.
+#
+#   1. Bump `version:` in pubspec.yaml, e.g. 1.0.1+2 -> 1.0.2+3
+#      (name before the +, build number after it: always raise the build number too)
+#   2. Commit and push to main. A push that changes pubspec.yaml starts this workflow; if there is
+#      no release for that version yet, it builds one (other pubspec edits are skipped quietly).
+#
+# Then open the draft on GitHub's Releases page, write the notes and click Publish.
+# "Run workflow" on the Actions page builds the current pubspec version from any branch.
+#
+# Repository secret needed (Settings › Secrets and variables › Actions):
+#   ANDROID_DEBUG_KEYSTORE   base64 of ~/.android/debug.keystore from the PC that built earlier
+#                            releases. Same key = the APK installs over the old app (keeps data)
+#                            and Google Drive sign-in keeps working (its OAuth client is tied to
+#                            this key's SHA-1).
+
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths: [pubspec.yaml]
+  workflow_dispatch:
+
+permissions:
+  contents: write # create the draft release and upload the APK
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # SHA-256 of the androiddebugkey certificate releases are signed with. The build fails
+  # if the APK is signed with anything else.
+  CERT_SHA256: 9624fbe19a468730295333ed03d63746785dbc5f9822f68b44cea58a95260245
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the version
+        id: version
+        run: |
+          full=$(grep -E '^version:' pubspec.yaml | awk '{print $2}')
+          v=${full%%+*}
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          if gh release view "v$v" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+              echo "A release for v$v already exists: pubspec.yaml changed without a version bump. Nothing to do."
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "::error::A release for v$v already exists (published or draft). Bump the version in pubspec.yaml, or delete that release first."
+            exit 1
+          fi
+          echo "Building v$v ($full)"
+
+      - name: Restore the signing key
+        if: steps.version.outputs.skip != 'true'
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then
+            echo "::error::Add the ANDROID_DEBUG_KEYSTORE repository secret (base64 of ~/.android/debug.keystore)."
+            exit 1
+          fi
+          mkdir -p ~/.android
+          echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
+
+      - uses: actions/setup-java@v4
+        if: steps.version.outputs.skip != 'true'
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: subosito/flutter-action@v2
+        if: steps.version.outputs.skip != 'true'
+        with:
+          channel: stable
+          flutter-version: 3.50.1 # same as local development
+          cache: true
+
+      - name: Analyze
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          flutter pub get
+          flutter analyze
+
+      - name: Build the APK
+        if: steps.version.outputs.skip != 'true'
+        run: flutter build apk --release --split-per-abi
+
+      - name: Check the signature
+        if: steps.version.outputs.skip != 'true'
+        run: |
+          apk=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)/apksigner
+          got=$("$apksigner" verify --print-certs "$apk" | grep -m1 'certificate SHA-256 digest' | awk '{print $NF}')
+          if [ "$got" != "$CERT_SHA256" ]; then
+            echo "::error::APK is signed with $got, expected $CERT_SHA256. It would not install over the existing app and Google sign-in would fail. Check the ANDROID_DEBUG_KEYSTORE secret."
+            exit 1
+          fi
+          if unzip -p "$apk" AndroidManifest.xml | grep -qaP 't\x00e\x00s\x00t\x00O\x00n\x00l\x00y'; then
+            echo "::error::APK is marked test-only; phones refuse to install it."
+            exit 1
+          fi
+
+      - name: Create the draft release
+        if: steps.version.outputs.skip != 'true'
+        env:
+          V: ${{ steps.version.outputs.version }}
+        run: |
+          mkdir dist-release
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "dist-release/WorkoutTracker-v$V-arm64.apk"
+          cd dist-release
+          sha256sum -b "WorkoutTracker-v$V-arm64.apk" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          cat > notes.md <<EOF
+          ## What's new
+          - (write the notes, then publish)
+
+          ## Install
+          Download \`WorkoutTracker-v$V-arm64.apk\` and open it on your Android phone (arm64, so any modern device). It installs over the previous version and keeps your data.
+          EOF
+          gh release create "v$V" --repo "$GITHUB_REPOSITORY" --draft --target "$GITHUB_SHA" \
+            --title "v$V" --notes-file notes.md \
+            "WorkoutTracker-v$V-arm64.apk" SHA256SUMS.txt
+          echo "Draft release v$V created: open Releases on GitHub to write the notes and publish it."

@@ -2,7 +2,7 @@ name: workout_tracker
 description: "Offline workout tracker for Android: split-day plans, warm-up / cool-down, live workout logging, history and CSV backup."
 publish_to: 'none'
 
-version: 1.0.0+1
+version: 1.0.1+2
 
 environment:
   sdk: ^3.14.0
